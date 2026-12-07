@@ -1,0 +1,18 @@
+# Local stack: worker pool + a shared data volume simulating the buckets.
+# On the user's Mac (Docker installed): `docker compose up --build`.
+# Drop files into ./local-buckets/staging and watch them land in
+# ./local-buckets/clean (signed tags) or ./local-buckets/quarantine.
+services:
+  worker:
+    build: .
+    environment:
+      SPTQ_SIGNING_KEY: ${SPTQ_SIGNING_KEY:-local-dev-only-key}
+      SPTQ_WORKERS: ${SPTQ_WORKERS:-4}
+      SPTQ_QUEUE_DIR: /data/staging
+      SPTQ_BASE_DIR: /data
+    volumes:
+      - ./local-buckets:/data
+    restart: unless-stopped
+
+  # Optional: scale the pool with `docker compose up --scale worker=3`.
+  # Each replica claims files atomically from the shared staging dir.

@@ -1,0 +1,3 @@
+Quarterly report draft.
+All figures are placeholders for the integration test.
+Nothing executable here.

@@ -1,0 +1,8 @@
+# Runtime image only; no build context exclusions needed beyond these.
+.venv/
+__pycache__/
+.pytest_cache/
+local-buckets/
+terraform/.terraform/
+terraform/*.tfstate*
+.git/

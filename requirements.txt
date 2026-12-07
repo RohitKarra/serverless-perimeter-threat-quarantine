@@ -1,0 +1,4 @@
+# Runtime dependencies. boto3 is only needed by the Lambda handler in AWS;
+# it is imported lazily, so local runs work without it.
+yara-python>=4.3.0
+boto3>=1.34.0
