@@ -108,22 +108,40 @@ class ClamAvEngine:
     """Signature scan via a real ClamAV binary, else a labelled fallback."""
 
     def __init__(self) -> None:
-        self.binary = shutil.which("clamdscan") or shutil.which("clamscan")
+        self._clamdscan = shutil.which("clamdscan")
+        self._clamscan = shutil.which("clamscan")
+        self.binary = self._clamdscan or self._clamscan
         self.engine = (
             "clamdscan"
-            if shutil.which("clamdscan")
-            else ("clamscan" if shutil.which("clamscan") else "signature-fallback")
+            if self._clamdscan
+            else ("clamscan" if self._clamscan else "signature-fallback")
+        )
+
+    def _run_binary(self, binary: str, path: Path) -> subprocess.CompletedProcess[str]:
+        cmd = [binary]
+        if Path(binary).name == "clamdscan":
+            cmd.append("--fdpass")
+        cmd.extend(["--no-summary", str(path)])
+        return subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=120,
         )
 
     def scan(self, path: Path) -> str:
         """Return ``"clean"`` or ``"infected:<signature-name>"``."""
         if self.binary:
-            proc = subprocess.run(
-                [self.binary, "--no-summary", str(path)],
-                capture_output=True,
-                text=True,
-                timeout=120,
-            )
+            proc = self._run_binary(self.binary, path)
+            # If clamdscan cannot reach clamd, fall back to standalone clamscan.
+            if (
+                proc.returncode == 2
+                and self.binary == self._clamdscan
+                and self._clamscan
+            ):
+                self.binary = self._clamscan
+                self.engine = "clamscan"
+                proc = self._run_binary(self.binary, path)
             # clamscan exit 0 = clean, 1 = infected, 2 = error.
             if proc.returncode == 1:
                 name = self._parse_signature(proc.stdout)
