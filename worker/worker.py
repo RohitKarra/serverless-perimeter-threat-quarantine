@@ -73,7 +73,7 @@ class Metrics:
             ]
         return "\n".join(lines) + "\n"
 
-    def serve(self, port: int) -> ThreadingHTTPServer:
+    def serve(self, port: int, host: str = "127.0.0.1") -> ThreadingHTTPServer:
         metrics = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -91,7 +91,7 @@ class Metrics:
             def log_message(self, *args) -> None:
                 pass
 
-        server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+        server = ThreadingHTTPServer((host, port), Handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         return server
 
@@ -212,13 +212,18 @@ def main(argv: list[str] | None = None) -> int:
         default=0,
         help="Serve Prometheus /metrics on this port (0 disables).",
     )
+    parser.add_argument(
+        "--metrics-host",
+        default="127.0.0.1",
+        help="Address /metrics binds to (use 0.0.0.0 in a container).",
+    )
     args = parser.parse_args(argv)
 
     pool = WorkerPool(
         queue_dir=args.queue_dir, base_dir=args.base_dir, workers=args.workers
     )
     if args.metrics_port:
-        pool.metrics.serve(args.metrics_port)
+        pool.metrics.serve(args.metrics_port, args.metrics_host)
     if args.once:
         for r in pool.run_once():
             print(json.dumps(r))
