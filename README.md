@@ -1,157 +1,149 @@
 # serverless-perimeter-threat-quarantine
 
-Event-driven, serverless pipeline that scans untrusted file uploads with
-**YARA heuristics + ClamAV signatures** at the public ingress edge and
-quarantines threats *before* they reach internal microservices — without
-making users wait on a synchronous scan.
+[![CI](https://github.com/RohitKarra/serverless-perimeter-threat-quarantine/actions/workflows/ci.yml/badge.svg)](https://github.com/RohitKarra/serverless-perimeter-threat-quarantine/actions/workflows/ci.yml)
+[![CodeQL](https://github.com/RohitKarra/serverless-perimeter-threat-quarantine/actions/workflows/codeql.yml/badge.svg)](https://github.com/RohitKarra/serverless-perimeter-threat-quarantine/actions/workflows/codeql.yml)
+[![Security Scan](https://github.com/RohitKarra/serverless-perimeter-threat-quarantine/actions/workflows/security-scan.yml/badge.svg)](https://github.com/RohitKarra/serverless-perimeter-threat-quarantine/actions/workflows/security-scan.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
 
-> **Status:** local-first reference implementation. The pipeline runs
-> fully offline against local directories (see
-> [Run it locally](#run-it-locally)); `terraform/` provisions the real AWS
-> topology. No AWS credentials are needed to develop or test.
+Event-driven, serverless perimeter pipeline that scans untrusted file uploads with **YARA heuristics + ClamAV signatures** at the public ingress edge and isolates threats *before* they ever reach internal microservices — without forcing users to wait on synchronous scans.
 
-## Problem
+> **Local-first reference implementation:** Develop, test, and benchmark the full state machine completely offline against local directories with zero AWS credentials. `terraform/` provisions the production AWS topology.
 
-Enterprise microservices accept file uploads from the public internet
-(resumes, invoices, images, documents). A single zero-day malicious
-upload that reaches an internal service can become the entry point for
-lateral movement. The classic fixes are all bad trade-offs:
+---
 
-| Approach | Problem |
-|---|---|
-| Scan synchronously in the upload request | Adds seconds of latency; uploads time out; one slow scan stalls users |
-| Trust uploads, scan later in batch | Malicious files sit in internal storage for hours before detection |
-| Block whole file types | Breaks legitimate business workflows (macros, installers, archives) |
+## Table of Contents
 
-## Solution
+- [Why Decouple Upload Acceptance from Inspection?](#why-decouple-upload-acceptance-from-inspection)
+- [Architecture](#architecture)
+- [Component Reference](#component-reference)
+- [Reference Benchmarks](#reference-benchmarks)
+- [Quickstart (Local, Zero AWS Credentials)](#quickstart-local-zero-aws-credentials)
+- [Running with Docker & Real ClamAV](#running-with-docker--real-clamav)
+- [Deploying to AWS with Terraform](#deploying-to-aws-with-terraform)
+- [Security Design & Threat Model](#security-design--threat-model)
+- [CI/CD & Security Automation](#cicd--security-automation)
+- [Roadmap & Contributing](#roadmap--contributing)
+- [Security & License](#security--license)
 
-Decouple **acceptance** from **inspection**. Uploads land in an isolated
-staging bucket and return immediately. An S3 event fans out to a scan
-queue; a worker pool (Lambda in AWS, containers locally) runs YARA +
-ClamAV in parallel and a state machine promotes or quarantines the file:
+---
 
-- **Clean** → copied to the internal bucket with HMAC-signed metadata
-  tags (`sptq-verdict`, `sptq-sha256`, `sptq-signature`) so downstream
-  services can verify the file was scanned and untampered.
-- **Flagged** → moved to an isolated quarantine bucket, permissions
-  revoked, and a structured JSON security alert emitted (SIEM/SOAR-ready).
+## Why Decouple Upload Acceptance from Inspection?
 
-```mermaid
-flowchart LR
-    U[User / public ingress] -->|presigned upload| S3S[(Staging bucket\nuntrusted)]
-    S3S -->|ObjectCreated| SQS[SQS scan queue\n+ DLQ]
-    SQS --> L[Lambda scanner\nYARA + ClamAV]
-    L -->|clean| S3C[(Internal bucket\nsigned tags)]
-    L -->|flagged| S3Q[(Quarantine bucket\ndeny-all, analyst only)]
-    L -->|flagged| SNS[SNS alert topic]
-    SNS --> SIEM[SIEM / PagerDuty]
-    S3C --> M[Internal microservices\nverify HMAC tags]
-    S3Q --> A[Security analyst review]
-```
+| Traditional Pattern | Trade-off |
+| --- | --- |
+| Synchronous scan inside upload request | Adds seconds of latency, causes gateway timeouts, stalls users |
+| Trust uploads & batch scan overnight | Malicious files sit inside internal storage for hours |
+| Hard-block broad file extensions | Breaks legitimate enterprise workflows (archives, documents) |
 
-State machine: `STAGED → SCANNING → CLEAN | QUARANTINED`.
+`serverless-perimeter-threat-quarantine` lands untrusted uploads in an isolated staging bucket via presigned URLs, fans out through SQS to dual-engine YARA + ClamAV scanners, and enforces a strict state machine:
+
+`STAGED → SCANNING → CLEAN | QUARANTINED`
+
+- **Clean** → Promoted to the internal bucket with **HMAC-SHA256** signed metadata tags (`sptq-verdict`, `sptq-sha256`, `sptq-signature`) verified in constant time by downstream microservices.
+- **Flagged** → Moved to a deny-all quarantine bucket (analyst-only IAM), staging object purged, and a structured JSON security alert (`file.quarantined`) published for SIEM/SOAR ingestion.
+
+---
 
 ## Architecture
 
-| Component | File | Role |
-|---|---|---|
-| YARA + ClamAV scanner | `src/scanner.py` | Dual-engine verdict; reports which engine actually ran |
-| Pure-Python YARA fallback | `src/yara_fallback.py` | Evaluates the same `rules/*.yar` when libyara is absent (dev/CI fallback, clearly labelled) |
-| YARA rules | `rules/` | EICAR test signature, suspicious PE, double-extension, packer, PowerShell cradle, reverse-shell, Office macro rules |
-| State machine | `src/state_machine.py` | Promote (signed tags) / quarantine (revoke + alert); local-directory backend simulates S3 |
-| HMAC signing | `src/signing.py` | HMAC-SHA256 tags for promoted files; constant-time verify |
-| Structured alerts | `src/alerts.py` | Versioned JSON alert schema (`file.quarantined`) |
-| Lambda handler | `src/lambda_handler.py` | SQS consumer; storage-agnostic, unit-testable without AWS |
-| Worker pool | `worker/worker.py` | Containerized, parallel pool; atomic claim via per-thread staging dirs |
-| Infrastructure | `terraform/` | 3 KMS-encrypted S3 buckets (public access blocked), SQS + DLQ, SNS alerts, Lambda + least-privilege IAM |
-| CI/CD | `.github/workflows/ci.yml` | pytest, Terraform fmt/validate, SonarQube SAST, Cosign keyless image signing, EICAR integration tests |
+```mermaid
+flowchart LR
+    U[User / Public Ingress] -->|presigned upload| S3S[(Staging Bucket\nuntrusted · KMS)]
+    S3S -->|ObjectCreated| SQS[SQS Scan Queue\n+ DLQ]
+    SQS --> L[Lambda / Worker Pool\nYARA + ClamAV]
+    L -->|clean| S3C[(Internal Bucket\nHMAC-signed tags)]
+    L -->|flagged| S3Q[(Quarantine Bucket\ndeny-all · analyst only)]
+    L -->|flagged| SNS[SNS Alert Topic]
+    SNS --> SIEM[SIEM / PagerDuty]
+    S3C --> M[Internal Microservices\nverify HMAC tags]
+    S3Q --> A[Security Analyst Review]
+```
 
-### Detection engines — honest labelling
+---
 
-The verdict records exactly which engines ran, because a fallback must
-never be mistaken for the real thing:
+## Component Reference
 
-- **YARA:** `yara-python` (real libyara) when installed; otherwise the
-  pure-Python matcher in `src/yara_fallback.py` (`yara_engine:
-  "pure-python-fallback"`). Both evaluate the same rule files.
-- **ClamAV:** `clamdscan`/`clamscan` when a daemon or binary is present.
-  When it is not, a **clearly-labelled `signature-fallback`** checks only
-  the harmless EICAR test signature (`clamav_engine:
-  "signature-fallback"`). It is not ClamAV and is never reported as such.
+| Component | Path | Responsibility |
+| --- | --- | --- |
+| Dual-engine scanner | `src/scanner.py` | Runs YARA + ClamAV and explicitly labels which engine executed |
+| Pure-Python YARA fallback | `src/yara_fallback.py` | Evaluates `rules/*.yar` in dev/CI environments without `libyara` |
+| YARA detection rules | `rules/` | EICAR test signature, suspicious PE, double extension, packers, PowerShell cradles, reverse shells, Office macros |
+| State machine | `src/state_machine.py` | Atomic promote/quarantine transitions with local filesystem S3 simulation |
+| Cryptographic signing | `src/signing.py` | HMAC-SHA256 promotion tags + constant-time verification |
+| Structured alerts | `src/alerts.py` | Versioned JSON alert payloads (`file.quarantined`) |
+| Lambda handler | `src/lambda_handler.py` | Storage-agnostic SQS consumer unit-tested offline |
+| Worker pool | `worker/worker.py` | Parallel containerized worker with per-thread atomic claiming |
+| Infrastructure as Code | `terraform/` | 3 KMS-encrypted S3 buckets, SQS + DLQ, SNS alerts, Lambda + least-privilege IAM |
 
-## Benchmarks
+### Honest Engine Telemetry
 
-Measured in this VM (Python 3.12, real `yara-python`, ClamAV **not**
-installed → labelled signature fallback), 51 files at 4 KiB each
-(50 clean + 1 EICAR):
+Verdicts always record the exact engines that ran — a fallback is never misreported as a full daemon:
+- **YARA:** Uses `yara-python` (`libyara`) when available; otherwise labels `yara_engine: "pure-python-fallback"`.
+- **ClamAV:** Uses `clamdscan` / `clamscan` when present; otherwise uses a clearly labelled `clamav_engine: "signature-fallback"` (EICAR test signature only).
+
+---
+
+## Reference Benchmarks
+
+Reproduce on your own hardware via `python scripts/benchmark.py --files 50 --size-kb 4`. Baseline profile (Python 3.12, `yara-python` + labelled ClamAV fallback, 51 × 4 KiB files including EICAR):
 
 | Metric | Value |
-|---|---|
-| Mean scan latency (both engines) | **0.09 ms** |
-| Median scan latency | 0.07 ms |
-| p95 scan latency | 0.18 ms |
-| Max scan latency | 0.43 ms |
-| Flagged | 1 / 51 (the EICAR file, by both engines) |
-| End-to-end throughput, single worker | **2,596 files/sec** (51 files in 0.02 s) |
+| --- | --- |
+| Mean / median scan latency | **0.09 ms** / **0.07 ms** |
+| p95 / max scan latency | 0.18 ms / 0.43 ms |
+| EICAR detection rate | **1 / 1 (100%)** |
+| Single-worker end-to-end throughput | **2,596 files/sec** |
 
-Caveats, stated plainly: these are small-file, local numbers with the
-ClamAV fallback, not a production load test. A real `clamd` scan of a
-multi-MB file typically costs tens of milliseconds; re-run
-`python scripts/benchmark.py` on your own hardware and with the real
-daemon (see [On a Mac with Docker](#on-a-mac-with-docker)) before
-quoting numbers. Throughput scales horizontally — add worker replicas
-or Lambda concurrency; the queue, not the scanner, is the bottleneck.
+*Note: Real `clamd` scanning on multi-MB binaries adds tens of milliseconds per file; throughput scales horizontally via worker replicas or Lambda concurrency.*
 
-Reproduce: `python scripts/benchmark.py --files 50 --size-kb 4`
+---
 
-## Run it locally
-
-No AWS credentials, no Docker needed:
+## Quickstart (Local, Zero AWS Credentials)
 
 ```bash
-python -m venv .venv && source .venv/bin/activate
+git clone https://github.com/RohitKarra/serverless-perimeter-threat-quarantine.git
+cd serverless-perimeter-threat-quarantine
+python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt -r requirements-dev.txt
-pytest -v                                  # 19 tests, must all pass
+pytest -v
+```
 
-# Scan one file (exit 0 = clean, 2 = flagged)
+Scan individual files (exit `0` = clean, `2` = flagged) or run the full local bucket pipeline:
+
+```bash
 python -m src.local_runner scan tests/eicar_test_file.txt
 python -m src.local_runner scan tests/clean_sample.txt
 
-# Run the whole pipeline against local "buckets"
 mkdir -p local-buckets/staging
 cp tests/eicar_test_file.txt local-buckets/staging/eicar.txt
-cp tests/clean_sample.txt  local-buckets/staging/report.txt
+cp tests/clean_sample.txt local-buckets/staging/report.txt
+
 SPTQ_SIGNING_KEY=local-dev-only-key \
   python -m src.local_runner run --base-dir ./local-buckets
-# -> local-buckets/clean/report.txt (+ .tags.json, HMAC-signed)
-# -> local-buckets/quarantine/eicar.txt (mode 000 + .quarantine manifest)
-# -> local-buckets/alerts/<uuid>.json
+```
 
-# Worker pool (parallel, 4 workers by default)
+Run the multi-threaded worker pool:
+
+```bash
 python -m worker.worker --queue-dir ./local-buckets/staging \
   --base-dir ./local-buckets --workers 4 --once
 ```
 
-Set `SPTQ_SIGNING_KEY` to a real secret in production (KMS / Secrets
-Manager); the local default is dev-only.
+---
 
-## On a Mac with Docker
-
-Docker is installed on the Mac — this is where the real ClamAV daemon
-and the container image are exercised (Docker is **not** available in
-the Linux VM used to develop this repo, so these steps were not run
-here):
+## Running with Docker & Real ClamAV
 
 ```bash
 docker compose up --build
-# Drop files into ./local-buckets/staging; watch clean/ vs quarantine/.
-docker compose up --scale worker=3        # scale the pool
-docker compose exec worker clamdscan --version   # confirm real ClamAV
-docker compose exec worker freshclam      # refresh signatures manually
-docker build -t sptq-worker .             # build the image standalone
+docker compose up --scale worker=3
+docker compose exec worker clamdscan --version
+docker compose exec worker freshclam
 ```
 
-## Deploy to AWS
+---
+
+## Deploying to AWS with Terraform
 
 ```bash
 cd terraform
@@ -160,46 +152,43 @@ terraform plan -var alert_email=security@example.com
 terraform apply
 ```
 
-Creates the staging / quarantine / clean buckets (KMS-encrypted,
-versioned, public access blocked, quarantine deny-all except the
-analyst role), the SQS queue + DLQ, the SNS alert topic, and the
-scanner Lambda with least-privilege IAM. Configure remote state
-(S3 + DynamoDB) before applying in a shared environment — the backend
-block is intentionally left commented in `terraform/versions.tf`.
+Configure a remote S3 + DynamoDB state backend in `terraform/versions.tf` before deploying to shared environments.
 
-## Tests
+---
 
-```bash
-pytest -v
-```
+## Security Design & Threat Model
 
-19 tests: EICAR flagged by both engines, clean file promoted with
-verifiable HMAC tags, flagged file quarantined with permissions revoked
-(mode `000`) and a structured alert, mixed-batch processing, the Lambda
-handler against a fake S3/SNS backend, the worker pool draining a queue,
-and the pure-Python YARA fallback (including `$mz at 0` semantics).
-Integration tests use only the harmless EICAR test signature — no real
-malware is ever handled.
+See [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) for the full threat model. Key controls:
+- All three S3 buckets enforce Block Public Access and KMS encryption; staging accepts uploads strictly via short-lived presigned URLs and expires abandoned objects after 7 days.
+- Quarantined objects are isolated in a deny-all bucket accessible only to the dedicated security-analyst IAM role.
+- Downstream services verify `sptq-signature` (`HMAC-SHA256` over `<sha256>:clean`) in constant time (`src/signing.py:verify_file_record`).
+- Integration tests exclusively use the harmless standard **EICAR** test string — no real malware is ever committed.
 
-CI (`.github/workflows/ci.yml`) additionally runs Terraform
-fmt/validate, a SonarQube SAST scan, and — on `main` — builds the
-worker image and signs it with Cosign (keyless, GitHub OIDC), then
-verifies the signature.
+---
 
-## Security notes
+## CI/CD & Security Automation
 
-- All three buckets block public access; "public staging" means
-  *reachable via presigned upload URLs from the ingress edge*, never a
-  public ACL or bucket policy.
-- Quarantined objects are deny-all except the security-analyst role;
-  staging leftovers expire after 7 days (lifecycle rule) so the edge
-  bucket can never become a dead-drop.
-- Promoted files carry HMAC tags; downstream services should verify
-  `sptq-signature` over `<sha256>:clean` before trusting a file
-  (see `src/signing.py:verify_file_record`).
-- YARA rules are heuristics: a match quarantines for analyst review, it
-  is not by itself proof of malware. Tune `rules/` for your threat model.
+- **CI (`.github/workflows/ci.yml`):** Full ClamAV + libyara pytest/EICAR integration suite, local pipeline smoke test, Terraform fmt/validate, optional SonarQube SAST, and on `main` builds + publishes the worker image with **Sigstore Cosign** keyless OIDC signing & verification.
+- **CodeQL (`.github/workflows/codeql.yml`):** Static analysis for Python & GitHub Actions.
+- **Security Scan (`.github/workflows/security-scan.yml`):** Trivy vulnerability/Terraform/Dockerfile scanning (SARIF upload), Gitleaks secret detection, and PR Dependency Review.
+- **PR Review & Hygiene (`.github/workflows/pr-review.yml`):** Conventional Commit PR titles, automatic path-based labeling (`python`, `security`, `terraform`, `ci`, `documentation`), and PR summary comments.
+- **Dependabot (`.github/dependabot.yml`):** Weekly dependency updates across pip, Terraform, Docker, and GitHub Actions.
 
-## License
+---
 
-MIT — see [LICENSE](LICENSE).
+## Roadmap & Contributing
+
+Contributions are welcome! Check [open issues](https://github.com/RohitKarra/serverless-perimeter-threat-quarantine/issues) and [`good first issue`](https://github.com/RohitKarra/serverless-perimeter-threat-quarantine/issues?q=is%3Aopen+is%3Aissue+label%3A%22good+first+issue%22) items, including:
+- Archive-bomb / zip-slip depth & decompression-ratio protection before scanning
+- Prometheus metrics exporter for scan latency, quarantine counts, and signature freshness
+- AWS KMS envelope-key integration for `SPTQ_SIGNING_KEY` rotation
+- Expanded YARA rulesets (PDF JavaScript, SVG/XXE payloads, polyglot images)
+
+Please review [CONTRIBUTING.md](CONTRIBUTING.md) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) before opening a PR.
+
+---
+
+## Security & License
+
+- **Security:** See [SECURITY.md](SECURITY.md) for private vulnerability reporting.
+- **License:** MIT — see [LICENSE](LICENSE).
