@@ -158,3 +158,28 @@ def test_worker_pool_drains_queue(tmp_path, monkeypatch):
     assert pool.processed == 4
     assert pool.flagged == 1
     assert list(queue.iterdir()) == []
+
+
+def test_worker_metrics_exposition(tmp_path):
+    """Worker /metrics counts clean and EICAR scans in Prometheus format."""
+    from urllib.request import urlopen
+
+    from worker.worker import WorkerPool
+
+    queue = tmp_path / "queue"
+    queue.mkdir()
+    shutil.copy(EICAR_FILE, queue / "eicar.txt")
+    shutil.copy(CLEAN_FILE, queue / "report.txt")
+
+    pool = WorkerPool(queue_dir=queue, base_dir=tmp_path / "buckets", workers=2)
+    server = pool.metrics.serve(0)
+    try:
+        pool.run_once()
+        url = f"http://127.0.0.1:{server.server_address[1]}/metrics"
+        body = urlopen(url).read().decode()
+    finally:
+        server.shutdown()
+    assert "sptq_files_scanned_total 2\n" in body
+    assert "sptq_alerts_emitted_total 1\n" in body
+    assert "sptq_scan_duration_seconds_count 2\n" in body
+    assert 'sptq_scan_duration_seconds_bucket{le="+Inf"} 2\n' in body

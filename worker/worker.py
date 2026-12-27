@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
 
@@ -30,6 +31,69 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.scanner import Scanner  # noqa: E402
 from src.state_machine import StateMachine  # noqa: E402
+
+
+_BUCKETS = (0.01, 0.05, 0.1, 0.5, 1, 5, 10, 30)
+
+
+class Metrics:
+    """Minimal thread-safe Prometheus counters/histogram (no dependencies)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.files_scanned = 0
+        self.alerts_emitted = 0
+        self._bucket_counts = [0] * len(_BUCKETS)
+        self._duration_sum = 0.0
+
+    def observe(self, seconds: float, alert: bool) -> None:
+        with self._lock:
+            self.files_scanned += 1
+            self.alerts_emitted += int(alert)
+            self._duration_sum += seconds
+            for i, le in enumerate(_BUCKETS):
+                if seconds <= le:
+                    self._bucket_counts[i] += 1
+
+    def render(self) -> str:
+        with self._lock:
+            lines = [
+                "# TYPE sptq_files_scanned_total counter",
+                f"sptq_files_scanned_total {self.files_scanned}",
+                "# TYPE sptq_alerts_emitted_total counter",
+                f"sptq_alerts_emitted_total {self.alerts_emitted}",
+                "# TYPE sptq_scan_duration_seconds histogram",
+            ]
+            for le, n in zip(_BUCKETS, self._bucket_counts):
+                lines.append(f'sptq_scan_duration_seconds_bucket{{le="{le}"}} {n}')
+            lines += [
+                f'sptq_scan_duration_seconds_bucket{{le="+Inf"}} {self.files_scanned}',
+                f"sptq_scan_duration_seconds_sum {self._duration_sum}",
+                f"sptq_scan_duration_seconds_count {self.files_scanned}",
+            ]
+        return "\n".join(lines) + "\n"
+
+    def serve(self, port: int) -> ThreadingHTTPServer:
+        metrics = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path != "/metrics":
+                    self.send_error(404)
+                    return
+                body = metrics.render().encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; version=0.0.4")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args) -> None:
+                pass
+
+        server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return server
 
 
 class WorkerPool:
@@ -52,6 +116,7 @@ class WorkerPool:
         self._lock = threading.Lock()
         self.processed = 0
         self.flagged = 0
+        self.metrics = Metrics()
 
     def _thread_staging(self) -> Path:
         # Each worker thread owns a staging dir. Claiming = atomically
@@ -90,7 +155,11 @@ class WorkerPool:
         claimed = self._claim_next()
         if claimed is None:
             return None
+        started = time.perf_counter()
         transition = self._machine().process(claimed.name)
+        self.metrics.observe(
+            time.perf_counter() - started, transition.to_state == "QUARANTINED"
+        )
         with self._lock:
             self.processed += 1
             if transition.to_state == "QUARANTINED":
@@ -137,11 +206,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--base-dir", type=Path, required=True)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--once", action="store_true", help="Drain once and exit.")
+    parser.add_argument(
+        "--metrics-port",
+        type=int,
+        default=0,
+        help="Serve Prometheus /metrics on this port (0 disables).",
+    )
     args = parser.parse_args(argv)
 
     pool = WorkerPool(
         queue_dir=args.queue_dir, base_dir=args.base_dir, workers=args.workers
     )
+    if args.metrics_port:
+        pool.metrics.serve(args.metrics_port)
     if args.once:
         for r in pool.run_once():
             print(json.dumps(r))
