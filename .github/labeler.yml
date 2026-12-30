@@ -1,0 +1,25 @@
+python:
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'src/**'
+          - 'worker/**'
+          - 'scripts/**'
+          - 'tests/**'
+security:
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'rules/**'
+          - 'docs/THREAT_MODEL.md'
+terraform:
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'terraform/**'
+ci:
+  - changed-files:
+      - any-glob-to-any-file:
+          - '.github/**'
+documentation:
+  - changed-files:
+      - any-glob-to-any-file:
+          - '**/*.md'
+          - 'docs/**'

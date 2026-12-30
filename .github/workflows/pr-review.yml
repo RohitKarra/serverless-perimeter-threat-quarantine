@@ -1,0 +1,101 @@
+name: PR Review & Hygiene
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  semantic-title:
+    name: Conventional PR Title
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    steps:
+      - name: Validate Conventional Commit PR title
+        uses: amannn/action-semantic-pull-request@v6
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          types: |
+            feat
+            fix
+            docs
+            test
+            ci
+            refactor
+            chore
+            perf
+            security
+            build
+            style
+            revert
+
+  label-and-review:
+    name: Auto-Label & PR Checklist
+    runs-on: ubuntu-latest
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.actor != 'dependabot[bot]'
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Auto-label PR by changed paths
+        uses: actions/labeler@v7
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Post automated PR review summary
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const { data: files } = await github.rest.pulls.listFiles({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: pr.number,
+              per_page: 100,
+            });
+            const totalChanges = files.reduce((acc, f) => acc + f.changes, 0);
+            const sizeLabel =
+              totalChanges < 50 ? 'size/S' :
+              totalChanges < 250 ? 'size/M' :
+              totalChanges < 600 ? 'size/L' : 'size/XL';
+
+            const marker = '<!-- automated-pr-review -->';
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: pr.number,
+            });
+            const existing = comments.find(c => c.body && c.body.includes(marker));
+
+            const body = [
+              marker,
+              `### Automated PR Review Summary`,
+              `- **Changed files:** ${files.length} (\`+${pr.additions}\` / \`-${pr.deletions}\`, \`${sizeLabel}\`)`,
+              `- **Required checks:** CI test suite, CodeQL, Trivy IaC/vuln scan, Gitleaks secret scan, Conventional PR title`,
+              `- **Maintainer review:** \`@RohitKarra\` is auto-assigned via \`.github/CODEOWNERS\`.`,
+              ``,
+              `Thanks for contributing! Please ensure all CI checks are green and unit/integration tests cover your change.`,
+            ].join('\n');
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: pr.number,
+                body,
+              });
+            }
